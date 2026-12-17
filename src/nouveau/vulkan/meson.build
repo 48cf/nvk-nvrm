@@ -277,6 +277,33 @@ if with_platform_android
   nvk_files += files('nvk_android.c')
 endif
 
+# NVKMD backend for NVIDIA's open kernel modules.  Built separately because
+# its vendored RM headers (nvkmd/nvrm/rm) clash with Mesa's own NVIDIA
+# headers (e.g. nvtypes.h).
+libnvkmd_nvrm = static_library(
+  'nvkmd_nvrm',
+  files(
+    'nvkmd/nvrm/nvkmd_nvrm.h',
+    'nvkmd/nvrm/nvkmd_nvrm_pdev.c',
+    'nvkmd/nvrm/nvkmd_nvrm_rm.c',
+  ),
+  # Not nvk_deps: idep_nvidia_headers would put Mesa's nvtypes.h in scope
+  # (and compile nv_push.c here).  The RM headers must come first.
+  include_directories : [
+    include_directories('nvkmd/nvrm/rm'),
+    nvk_include_directories,
+    include_directories('../headers', '../winsys'),
+  ],
+  dependencies : [
+    dep_libdrm,
+    idep_mesautil,
+    idep_vulkan_runtime_headers,
+    idep_vulkan_util_headers,
+  ],
+  c_args : [no_override_init_args, nvk_flags],
+  gnu_symbol_visibility : 'hidden',
+)
+
 libnvk = static_library(
   'nvk',
   [
@@ -290,7 +317,7 @@ libnvk = static_library(
   ],
   include_directories : nvk_include_directories,
   dependencies : nvk_deps,
-  link_with : [libnvk_rs],
+  link_with : [libnvk_rs, libnvkmd_nvrm],
   c_args : [no_override_init_args, nvk_flags],
   gnu_symbol_visibility : 'hidden',
 )
