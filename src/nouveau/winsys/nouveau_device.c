@@ -354,6 +354,24 @@ init_shared_mem_sizes(struct nv_device_info *info)
    }
 }
 
+void
+nv_device_info_init_sm(struct nv_device_info *info)
+{
+   info->sm = sm_for_chipset(info->chipset);
+   info->max_warps_per_mp = max_warps_per_mp_for_sm(info->sm);
+   info->max_blocks_per_mp = max_blocks_per_mp_for_sm(info->sm);
+   info->mp_per_tpc = mp_per_tpc_for_chipset(info->chipset);
+   init_shared_mem_sizes(info);
+}
+
+const char *
+nv_device_name_for_chip(uint32_t dev_id,
+                        uint16_t subsystem_id,
+                        uint16_t subsystem_vendor_id)
+{
+   return name_for_chip(dev_id, subsystem_id, subsystem_vendor_id);
+}
+
 static int
 nouveau_ws_param(int fd, uint64_t param, uint64_t *value)
 {
@@ -571,7 +589,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
    if (nouveau_ws_context_create(device, NOUVEAU_WS_ALL_3D_ENGINES, &tmp_ctx))
       goto out_err;
 
-   device->info.sm = sm_for_chipset(device->info.chipset);
    device->info.cls_copy = tmp_ctx->copy.cls;
    device->info.cls_eng2d = tmp_ctx->eng2d.cls;
    device->info.cls_eng3d = tmp_ctx->eng3d.cls;
@@ -584,12 +601,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
       device->info.cls_vdec = tmp_ctx->vdec.cls;
       nouveau_ws_context_destroy(tmp_ctx);
    }
-
-   // for now we hardcode those values, but in the future Nouveau could provide that information to
-   // us instead.
-   device->info.max_warps_per_mp = max_warps_per_mp_for_sm(device->info.sm);
-   device->info.max_blocks_per_mp = max_blocks_per_mp_for_sm(device->info.sm);
-   device->info.mp_per_tpc = mp_per_tpc_for_chipset(device->info.chipset);
 
    /* Transfer queues require two kernel fixes:
     *   0ef5c4e4db ("nouveau: fix disabling the nonstall irq due to storm code")
@@ -611,7 +622,9 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
    device->info.has_video = device->nouveau_version >= 0x01000403 &&
                             device->info.cls_vdec != 0;
 
-   init_shared_mem_sizes(&device->info);
+   // for now we hardcode those values, but in the future Nouveau could provide that information to
+   // us instead.
+   nv_device_info_init_sm(&device->info);
 
    simple_mtx_init(&device->bos_lock, mtx_plain);
    device->bos = _mesa_pointer_hash_table_create(NULL);
