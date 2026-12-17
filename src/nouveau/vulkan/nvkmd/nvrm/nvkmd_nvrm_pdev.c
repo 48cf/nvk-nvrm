@@ -39,6 +39,11 @@
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrl2080/ctrl2080gr.h"
 #include "ctrl/ctrl2080/ctrl2080mc.h"
+#include "class/clc361.h"
+#include "nv_escape.h"
+#include "nv-unix-nvos-params-wrappers.h"
+
+#include <sys/mman.h>
 
 #define RM_ERR(log_obj, status, what)                                    \
    vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,                    \
@@ -286,9 +291,91 @@ nvrm_query_dev_info(struct nvkmd_nvrm_pdev *pdev,
    return VK_SUCCESS;
 }
 
+VkResult
+nvkmd_nvrm_pdev_get_usermode(struct nvkmd_nvrm_pdev *pdev,
+                             struct vk_object_base *log_obj,
+                             volatile uint32_t **usermode_out)
+{
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&pdev->usermode_mutex);
+
+   if (pdev->usermode != NULL)
+      goto out;
+
+   nvrm_handle h = nvkmd_nvrm_alloc_handle(pdev);
+   uint32_t st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client,
+                                  pdev->h_subdevice, &h, VOLTA_USERMODE_A,
+                                  NULL, 0);
+   if (st != NV_OK) {
+      result = RM_ERR(log_obj, st, "alloc VOLTA_USERMODE_A");
+      goto out;
+   }
+
+   /* BAR0 register page: must be mapped through the GPU node */
+   char path[32];
+   snprintf(path, sizeof(path), "/dev/nvidia%u", pdev->minor);
+   int map_fd = open(path, O_RDWR | O_CLOEXEC);
+   if (map_fd < 0) {
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice, h);
+      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
+                         "nvrm: failed to open %s: %m", path);
+      goto out;
+   }
+
+   nv_ioctl_nvos33_parameters_with_fd p = {
+      .params = {
+         .hClient = pdev->h_client,
+         .hDevice = pdev->h_subdevice,
+         .hMemory = h,
+         .offset = 0,
+         .length = 0x10000,
+      },
+      .fd = map_fd,
+   };
+   if (nvkmd_nvrm_ioctl(pdev->ctl_fd, NV_ESC_RM_MAP_MEMORY, &p, sizeof(p)))
+      p.params.status = NV_ERR_GENERIC;
+   if (p.params.status != NV_OK) {
+      close(map_fd);
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice, h);
+      result = RM_ERR(log_obj, p.params.status, "map VOLTA_USERMODE_A");
+      goto out;
+   }
+
+   void *map = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    map_fd, 0);
+   close(map_fd);
+   if (map == MAP_FAILED) {
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice, h);
+      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
+                         "nvrm: mmap of usermode failed: %m");
+      goto out;
+   }
+
+   pdev->h_usermode = h;
+   pdev->usermode_cookie = (uint64_t)(uintptr_t)p.params.pLinearAddress;
+   pdev->usermode = map;
+
+out:
+   *usermode_out = pdev->usermode;
+   simple_mtx_unlock(&pdev->usermode_mutex);
+   return result;
+}
+
 static void
 nvrm_pdev_close(struct nvkmd_nvrm_pdev *pdev)
 {
+   if (pdev->usermode != NULL) {
+      munmap((void *)pdev->usermode, 0x10000);
+      NVOS34_PARAMETERS u = {
+         .hClient = pdev->h_client,
+         .hDevice = pdev->h_subdevice,
+         .hMemory = pdev->h_usermode,
+         .pLinearAddress = (NvP64)(uintptr_t)pdev->usermode_cookie,
+      };
+      nvkmd_nvrm_ioctl(pdev->ctl_fd, NV_ESC_RM_UNMAP_MEMORY, &u, sizeof(u));
+   }
+
    /* Freeing the client frees all its children */
    if (pdev->h_client)
       nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, 0, pdev->h_client);
@@ -327,6 +414,7 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    pdev->ctl_fd = pdev->dev_fd = pdev->render_fd = pdev->primary_fd = -1;
+   simple_mtx_init(&pdev->usermode_mutex, mtx_plain);
 
    pdev->ctl_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
    if (pdev->ctl_fd < 0) {

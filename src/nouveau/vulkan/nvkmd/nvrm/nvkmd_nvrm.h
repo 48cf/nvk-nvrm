@@ -50,9 +50,19 @@ struct nvkmd_nvrm_pdev {
 
    struct vk_sync_type syncobj_sync_type;
    const struct vk_sync_type *sync_types[2];
+
+   /* VOLTA_USERMODE_A doorbell page, created on first channel */
+   simple_mtx_t usermode_mutex;
+   nvrm_handle h_usermode;
+   volatile uint32_t *usermode;
+   uint64_t usermode_cookie;
 };
 
 NVKMD_DECL_SUBCLASS(pdev, nvrm);
+
+VkResult nvkmd_nvrm_pdev_get_usermode(struct nvkmd_nvrm_pdev *pdev,
+                                      struct vk_object_base *log_obj,
+                                      volatile uint32_t **usermode_out);
 
 VkResult nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
                                     struct vk_object_base *log_obj,
@@ -150,12 +160,35 @@ struct nvkmd_nvrm_bind_ctx {
 
 NVKMD_DECL_SUBCLASS(ctx, nvrm_bind);
 
-/* TODO(milestone 3): real GPFIFO channels.  For now exec contexts accept
- * pushes without running them and signal everything immediately, which is
- * enough to create devices and test memory, but not to run any GPU work.
+/* Exec contexts are a TSG + subcontext + GPFIFO channel on GR0, with all
+ * requested engine classes bound to it.  Every flush appends a host
+ * semaphore release of a sequence number; completion is tracked by polling
+ * that semaphore.  signal() and sync() wait for completion on the CPU.
  */
+#define NVKMD_NVRM_GPFIFO_ENTRIES 1024
+
 struct nvkmd_nvrm_exec_ctx {
    struct nvkmd_ctx base;
+
+   nvrm_handle h_tsg;
+   nvrm_handle h_ctxshare;
+   nvrm_handle h_channel;
+
+   uint32_t work_submit_token;
+   volatile uint32_t *doorbell;
+
+   /* Sysmem: semaphore, GPFIFO ring and fence pushes (see ctx.c) */
+   struct nvkmd_mem *ring_mem;
+   /* Sysmem: error notifier */
+   struct nvkmd_mem *notifier_mem;
+   /* VRAM: USERD (GP_PUT/GP_GET) */
+   struct nvkmd_mem *userd_mem;
+
+   /* Next GPFIFO entry to write, and the last one handed to the GPU */
+   uint32_t put;
+   uint32_t kicked_put;
+
+   uint64_t seqno_submitted;
 };
 
 NVKMD_DECL_SUBCLASS(ctx, nvrm_exec);
