@@ -1153,8 +1153,16 @@ nvk_image_init(struct nvk_device *dev,
          return vk_errorf(dev, nil_image_error_to_vk_result(nil_err),
                           "Invalid image creation parameters");
 
+      /* Like the main planes, a temp with a PTE kind gets its own VA which
+       * is bound at bind_align_B granularity.
+       */
       image->stencil_copy_temp.plane_align_B =
          image->stencil_copy_temp.nil.align_B;
+      if (image->stencil_copy_temp.nil.pte_kind) {
+         image->stencil_copy_temp.plane_align_B =
+            MAX2(image->stencil_copy_temp.plane_align_B,
+                 pdev->nvkmd->bind_align_B);
+      }
    }
 
    uint64_t plane_offset_B = 0;
