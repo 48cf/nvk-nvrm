@@ -159,6 +159,8 @@ nvrm_pick_classes(const NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *cl,
       case 0xb5: slot = &info->cls_copy;    break;
       case 0x6f: slot = &info->cls_gpfifo;  break;
       case 0x2d: slot = &info->cls_eng2d;   break;
+      /* KEPLER_INLINE_TO_MEMORY_*, which NVK treats as M2MF */
+      case 0x40: slot = &info->cls_m2mf;    break;
       default: break;
       }
 
@@ -431,12 +433,10 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
       .has_compression = false,
    };
 
-   /* TODO: RM can use 64K/2M pages for VRAM.  Use the OS page size until we
-    * actually allocate and bind memory.
+   /* VRAM is allocated and mapped with 64K pages.  Sysmem uses 4K pages but
+    * nothing gets bound at finer than device granularity anyway.
     */
-   uint64_t os_page_size;
-   os_get_page_size(&os_page_size);
-   pdev->base.bind_align_B = os_page_size;
+   pdev->base.bind_align_B = 64 * 1024;
 
    struct stat st_buf;
    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st_buf) == 0)
@@ -508,16 +508,6 @@ static int
 nvkmd_nvrm_pdev_get_drm_primary_fd_op(struct nvkmd_pdev *pdev)
 {
    return nvkmd_nvrm_pdev_get_drm_primary_fd(nvkmd_nvrm_pdev(pdev));
-}
-
-static VkResult
-nvkmd_nvrm_create_dev(struct nvkmd_pdev *pdev,
-                      struct vk_object_base *log_obj,
-                      struct nvkmd_dev **dev_out)
-{
-   /* Milestone 2: VA space, memory, channels */
-   return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
-                    "nvrm: logical devices are not implemented yet");
 }
 
 const struct nvkmd_pdev_ops nvkmd_nvrm_pdev_ops = {
