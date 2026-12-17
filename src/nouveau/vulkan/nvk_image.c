@@ -1401,6 +1401,12 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
    } else {
       size_B = image->image_size_B;
       align_B = image->image_align_B;
+
+      /* For sparse images, alignment is the sparse block size and apps bind
+       * size / alignment blocks, so size has to be a whole number of them.
+       */
+      if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+         size_B = align64(size_B, align_B);
    }
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
