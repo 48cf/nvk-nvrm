@@ -415,6 +415,12 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
 
    pdev->ctl_fd = pdev->dev_fd = pdev->render_fd = pdev->primary_fd = -1;
    simple_mtx_init(&pdev->usermode_mutex, mtx_plain);
+   simple_mtx_init(&pdev->gem_mutex, mtx_plain);
+   pdev->gem_refs = _mesa_hash_table_u64_create(NULL);
+   if (pdev->gem_refs == NULL) {
+      FREE(pdev);
+      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    pdev->ctl_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
    if (pdev->ctl_fd < 0) {
@@ -513,7 +519,7 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
    pdev->base.ops = &nvkmd_nvrm_pdev_ops;
    pdev->base.debug_flags = debug_flags;
    pdev->base.kmd_info = (struct nvkmd_info) {
-      .has_dma_buf = false,
+      .has_dma_buf = true,
       .has_get_vram_used = false,
       .has_alloc_tiled = false,
       .has_map_fixed = true,
@@ -553,6 +559,7 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
 
 fail:
    nvrm_pdev_close(pdev);
+   _mesa_hash_table_u64_destroy(pdev->gem_refs);
    FREE(pdev);
    return result;
 }
@@ -563,7 +570,53 @@ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_pdev);
 
    nvrm_pdev_close(pdev);
+   _mesa_hash_table_u64_destroy(pdev->gem_refs);
    FREE(pdev);
+}
+
+void
+nvkmd_nvrm_pdev_gem_ref(struct nvkmd_nvrm_pdev *pdev, uint32_t handle)
+{
+   simple_mtx_lock(&pdev->gem_mutex);
+   uintptr_t cnt =
+      (uintptr_t)_mesa_hash_table_u64_search(pdev->gem_refs, handle);
+   _mesa_hash_table_u64_insert(pdev->gem_refs, handle, (void *)(cnt + 1));
+   simple_mtx_unlock(&pdev->gem_mutex);
+}
+
+/* PRIME import plus a reference, atomically with respect to unref closing
+ * the same handle.
+ */
+int
+nvkmd_nvrm_pdev_gem_prime_import(struct nvkmd_nvrm_pdev *pdev,
+                                 int dma_buf_fd, uint32_t *handle_out)
+{
+   simple_mtx_lock(&pdev->gem_mutex);
+   int ret = drmPrimeFDToHandle(pdev->render_fd, dma_buf_fd, handle_out);
+   if (ret == 0) {
+      uintptr_t cnt = (uintptr_t)
+         _mesa_hash_table_u64_search(pdev->gem_refs, *handle_out);
+      _mesa_hash_table_u64_insert(pdev->gem_refs, *handle_out,
+                                  (void *)(cnt + 1));
+   }
+   simple_mtx_unlock(&pdev->gem_mutex);
+   return ret;
+}
+
+void
+nvkmd_nvrm_pdev_gem_unref(struct nvkmd_nvrm_pdev *pdev, uint32_t handle)
+{
+   simple_mtx_lock(&pdev->gem_mutex);
+   uintptr_t cnt =
+      (uintptr_t)_mesa_hash_table_u64_search(pdev->gem_refs, handle);
+   assert(cnt > 0);
+   if (cnt > 1) {
+      _mesa_hash_table_u64_insert(pdev->gem_refs, handle, (void *)(cnt - 1));
+   } else {
+      _mesa_hash_table_u64_remove(pdev->gem_refs, handle);
+      drmCloseBufferHandle(pdev->render_fd, handle);
+   }
+   simple_mtx_unlock(&pdev->gem_mutex);
 }
 
 static uint64_t

@@ -17,6 +17,7 @@
 #include "nvkmd/nvkmd.h"
 #include "vk_drm_syncobj.h"
 #include "util/u_memory.h"
+#include "util/hash_table.h"
 #include "util/vma.h"
 
 #include <stddef.h>
@@ -56,9 +57,21 @@ struct nvkmd_nvrm_pdev {
    nvrm_handle h_usermode;
    volatile uint32_t *usermode;
    uint64_t usermode_cookie;
+
+   /* GEM handle (on render_fd) -> reference count.  PRIME hands out the
+    * same handle every time a dma-buf is imported, including our own
+    * exports, so handles are shared between memory objects.
+    */
+   simple_mtx_t gem_mutex;
+   struct hash_table_u64 *gem_refs;
 };
 
 NVKMD_DECL_SUBCLASS(pdev, nvrm);
+
+void nvkmd_nvrm_pdev_gem_ref(struct nvkmd_nvrm_pdev *pdev, uint32_t handle);
+void nvkmd_nvrm_pdev_gem_unref(struct nvkmd_nvrm_pdev *pdev, uint32_t handle);
+int nvkmd_nvrm_pdev_gem_prime_import(struct nvkmd_nvrm_pdev *pdev,
+                                     int dma_buf_fd, uint32_t *handle_out);
 
 VkResult nvkmd_nvrm_pdev_get_usermode(struct nvkmd_nvrm_pdev *pdev,
                                       struct vk_object_base *log_obj,
@@ -128,6 +141,9 @@ struct nvkmd_nvrm_mem {
    /* NV01_MEMORY_LOCAL_USER or NV01_MEMORY_SYSTEM */
    nvrm_handle h_mem;
    bool is_vram;
+
+   /* nvidia-drm GEM handle on render_fd for shared/imported memory */
+   uint32_t gem_handle;
 
    /* RM unmap cookies (NVOS33 pLinearAddress) for map and client_map */
    uint64_t map_cookie;

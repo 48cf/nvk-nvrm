@@ -12,8 +12,10 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #undef Status /* Xlib */
 
@@ -24,8 +26,66 @@
 #include "nv-unix-nvos-params-wrappers.h"
 #include "class/cl003e.h"
 #include "class/cl0040.h"
+#include "ctrl/ctrl0000/ctrl0000client.h"
+#include "ctrl/ctrl0000/ctrl0000unix.h"
 
 #define NVKMD_NVRM_OWNER 0x4e564b31 /* 'NVK1' */
+
+/* nvidia-drm GEM <-> NVKMS memory ioctls, from nv_drm_common_ioctl.h and
+ * nvkms-kapi-private.h.  These carry RM objects across processes as
+ * nvidia-drm GEM objects, which PRIME turns into dma-bufs.
+ */
+#define DRM_NVIDIA_GEM_IMPORT_NVKMS_MEMORY 0x01
+#define DRM_NVIDIA_GEM_EXPORT_NVKMS_MEMORY 0x09
+
+struct drm_nvidia_gem_import_nvkms_memory_params {
+   uint64_t mem_size;
+   uint64_t nvkms_params_ptr;
+   uint64_t nvkms_params_size;
+   uint32_t handle;
+   uint32_t __pad;
+};
+
+struct drm_nvidia_gem_export_nvkms_memory_params {
+   uint32_t handle;
+   uint32_t __pad;
+   uint64_t nvkms_params_ptr;
+   uint64_t nvkms_params_size;
+};
+
+#define DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, \
+            struct drm_nvidia_gem_import_nvkms_memory_params)
+#define DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GEM_EXPORT_NVKMS_MEMORY, \
+            struct drm_nvidia_gem_export_nvkms_memory_params)
+
+enum NvKmsSurfaceMemoryLayout {
+   NvKmsSurfaceMemoryLayoutBlockLinear = 0,
+   NvKmsSurfaceMemoryLayoutPitch = 1,
+};
+
+struct NvKmsKapiPrivSurfaceParams {
+   enum NvKmsSurfaceMemoryLayout layout;
+   struct {
+      struct {
+         NvU32 x;
+         NvU32 y;
+         NvU32 z;
+      } log2GobsPerBlock;
+      NvU32 pitchInBlocks;
+      NvBool genericMemory;
+   } blockLinear;
+};
+
+struct NvKmsKapiPrivImportMemoryParams {
+   int memFd;
+   struct NvKmsKapiPrivSurfaceParams surfaceParams;
+};
+
+struct NvKmsKapiPrivExportMemoryParams {
+   int memFd;
+};
 #define NVKMD_NVRM_VRAM_PAGE_B (64 * 1024)
 #define NVKMD_NVRM_SYSMEM_PAGE_B 4096
 
@@ -67,6 +127,101 @@ nvrm_alloc_phys(struct nvkmd_nvrm_pdev *pdev, bool vram, uint64_t size_B,
    return st;
 }
 
+/* Allocates a VA for the whole memory object and binds it */
+static VkResult
+nvrm_mem_bind_va(struct nvkmd_nvrm_dev *dev, struct nvkmd_nvrm_mem *mem,
+                 struct vk_object_base *log_obj, uint8_t pte_kind,
+                 uint64_t align_B)
+{
+   VkResult result;
+
+   result = nvkmd_dev_alloc_va(&dev->base, log_obj,
+                               mem->is_vram ? 0 : NVKMD_VA_GART, pte_kind,
+                               mem->base.size_B, align_B, 0 /* fixed_addr */,
+                               &mem->base.va);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0 /* va_offset_B */,
+                              &mem->base, 0 /* mem_offset_B */,
+                              mem->base.size_B);
+   if (result != VK_SUCCESS) {
+      nvkmd_va_free(mem->base.va);
+      mem->base.va = NULL;
+   }
+
+   return result;
+}
+
+/* Opens a fresh nvidiactl fd for carrying an RM object to or from
+ * nvidia-drm.  (NVIDIA's "EMPTY_FD" export flag is purely a userspace
+ * library thing: an unused nvidiactl fd is all the kernel wants.)
+ */
+static int
+nvrm_open_export_fd(void)
+{
+   return open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+}
+
+/* Wraps the RM memory object in an nvidia-drm GEM object so it can be
+ * exported with PRIME.
+ */
+static VkResult
+nvrm_mem_create_gem(struct nvkmd_nvrm_pdev *pdev, struct nvkmd_nvrm_mem *mem,
+                    struct vk_object_base *log_obj)
+{
+   int fd = nvrm_open_export_fd();
+   if (fd < 0) {
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "nvrm: failed to open nvidiactl: %m");
+   }
+
+   NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS ex = {
+      .object = {
+         .type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM,
+         .data.rmObject = {
+            .hDevice = pdev->h_device,
+            .hParent = pdev->h_device,
+            .hObject = mem->h_mem,
+         },
+      },
+      .fd = fd,
+   };
+   uint32_t st = nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client,
+                                    pdev->h_client,
+                                    NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
+                                    &ex, sizeof(ex));
+   if (st != NV_OK) {
+      close(fd);
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "nvrm: EXPORT_OBJECT_TO_FD failed: %s",
+                       nvkmd_nvrm_status_str(st));
+   }
+
+   /* The surface layout only matters to NVKMS for scanout */
+   struct NvKmsKapiPrivImportMemoryParams priv = {
+      .memFd = fd,
+      .surfaceParams.layout = NvKmsSurfaceMemoryLayoutPitch,
+   };
+   struct drm_nvidia_gem_import_nvkms_memory_params im = {
+      .mem_size = mem->base.size_B,
+      .nvkms_params_ptr = (uintptr_t)&priv,
+      .nvkms_params_size = sizeof(priv),
+   };
+   int ret = drmIoctl(pdev->render_fd,
+                      DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &im);
+   close(fd);
+   if (ret) {
+      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "nvrm: GEM_IMPORT_NVKMS_MEMORY failed: %m");
+   }
+
+   mem->gem_handle = im.handle;
+   nvkmd_nvrm_pdev_gem_ref(pdev, im.handle);
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
                uint64_t size_B, uint64_t align_B, uint8_t pte_kind,
@@ -78,12 +233,6 @@ nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    uint32_t st;
 
    assert(util_bitcount(flags & NVKMD_MEM_PLACEMENT_FLAGS) == 1);
-
-   /* TODO: NVKMD_MEM_SHARED needs dma-buf export */
-   if (flags & NVKMD_MEM_SHARED) {
-      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "nvrm: shared memory is not implemented yet");
-   }
 
    bool vram = !(flags & NVKMD_MEM_GART) &&
                pdev->base.dev_info.vram_size_B > 0;
@@ -131,24 +280,23 @@ nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    mem->h_mem = h_mem;
    mem->is_vram = vram;
 
-   result = nvkmd_dev_alloc_va(&dev->base, log_obj,
-                               vram ? 0 : NVKMD_VA_GART, pte_kind,
-                               size_B, align_B, 0 /* fixed_addr */,
-                               &mem->base.va);
-   if (result != VK_SUCCESS)
-      goto fail_mem;
+   if (flags & NVKMD_MEM_SHARED) {
+      result = nvrm_mem_create_gem(pdev, mem, log_obj);
+      if (result != VK_SUCCESS)
+         goto fail_mem;
+   }
 
-   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0 /* va_offset_B */,
-                              &mem->base, 0 /* mem_offset_B */, size_B);
+   result = nvrm_mem_bind_va(dev, mem, log_obj, pte_kind, align_B);
    if (result != VK_SUCCESS)
-      goto fail_va;
+      goto fail_gem;
 
    *mem_out = &mem->base;
 
    return VK_SUCCESS;
 
-fail_va:
-   nvkmd_va_free(mem->base.va);
+fail_gem:
+   if (mem->gem_handle)
+      nvkmd_nvrm_pdev_gem_unref(pdev, mem->gem_handle);
 fail_mem:
    FREE(mem);
 fail_phys:
@@ -179,14 +327,122 @@ nvkmd_nvrm_alloc_tiled_mem(struct nvkmd_dev *dev,
                          flags, mem_out);
 }
 
+/* dma-buf -> nvidia-drm GEM -> RM object in our client.  Only works for
+ * dma-bufs exported by nvidia-drm (from NVK or NVIDIA's own drivers).
+ */
 VkResult
-nvkmd_nvrm_import_dma_buf(struct nvkmd_dev *dev,
+nvkmd_nvrm_import_dma_buf(struct nvkmd_dev *_dev,
                           struct vk_object_base *log_obj,
-                          int fd, uint64_t va_align_B,
+                          int dma_buf_fd, uint64_t va_align_B,
                           struct nvkmd_mem **mem_out)
 {
-   return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                    "nvrm: dma-buf import is not implemented yet");
+   struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_dev);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_dev->pdev);
+   VkResult result;
+   uint32_t st;
+
+   off_t size = lseek(dma_buf_fd, 0, SEEK_END);
+   if (size <= 0) {
+      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "nvrm: failed to get dma-buf size: %m");
+   }
+   lseek(dma_buf_fd, 0, SEEK_SET);
+
+   uint32_t gem_handle;
+   if (nvkmd_nvrm_pdev_gem_prime_import(pdev, dma_buf_fd, &gem_handle)) {
+      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "nvrm: PRIME import failed: %m");
+   }
+
+   int fd = nvrm_open_export_fd();
+   if (fd < 0) {
+      result = vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "nvrm: failed to create an RM export fd");
+      goto fail_gem;
+   }
+
+   struct NvKmsKapiPrivExportMemoryParams priv = { .memFd = fd };
+   struct drm_nvidia_gem_export_nvkms_memory_params ex = {
+      .handle = gem_handle,
+      .nvkms_params_ptr = (uintptr_t)&priv,
+      .nvkms_params_size = sizeof(priv),
+   };
+   if (drmIoctl(pdev->render_fd, DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY,
+                &ex)) {
+      close(fd);
+      result = vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "nvrm: GEM_EXPORT_NVKMS_MEMORY failed (not an "
+                         "nvidia-drm dma-buf?): %m");
+      goto fail_gem;
+   }
+
+   nvrm_handle h_mem = nvkmd_nvrm_alloc_handle(pdev);
+   NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS im = {
+      .fd = fd,
+      .object = {
+         .type = NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM,
+         .data.rmObject = {
+            .hDevice = pdev->h_device,
+            .hParent = pdev->h_device,
+            .hObject = h_mem,
+         },
+      },
+   };
+   st = nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client, pdev->h_client,
+                           NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD,
+                           &im, sizeof(im));
+   close(fd);
+   if (st != NV_OK) {
+      result = vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "nvrm: IMPORT_OBJECT_FROM_FD failed: %s",
+                         nvkmd_nvrm_status_str(st));
+      goto fail_gem;
+   }
+
+   NV0000_CTRL_CLIENT_GET_ADDR_SPACE_TYPE_PARAMS as = { .hObject = h_mem };
+   st = nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client, pdev->h_client,
+                           NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE,
+                           &as, sizeof(as));
+   if (st != NV_OK) {
+      result = vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "nvrm: GET_ADDR_SPACE_TYPE failed: %s",
+                         nvkmd_nvrm_status_str(st));
+      goto fail_rm;
+   }
+   const bool vram =
+      as.addrSpaceType == NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE_VIDMEM;
+
+   struct nvkmd_nvrm_mem *mem = CALLOC_STRUCT(nvkmd_nvrm_mem);
+   if (mem == NULL) {
+      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_rm;
+   }
+
+   const enum nvkmd_mem_flags flags = NVKMD_MEM_SHARED | NVKMD_MEM_COHERENT |
+                                      NVKMD_MEM_CAN_MAP |
+                                      (vram ? NVKMD_MEM_LOCAL : NVKMD_MEM_GART);
+   nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_nvrm_mem_ops,
+                  flags, size, pdev->base.bind_align_B);
+   mem->h_mem = h_mem;
+   mem->is_vram = vram;
+   mem->gem_handle = gem_handle;
+
+   result = nvrm_mem_bind_va(dev, mem, log_obj, 0 /* pte_kind */,
+                             MAX2(va_align_B, pdev->base.bind_align_B));
+   if (result != VK_SUCCESS) {
+      FREE(mem);
+      goto fail_rm;
+   }
+
+   *mem_out = &mem->base;
+
+   return VK_SUCCESS;
+
+fail_rm:
+   nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_device, h_mem);
+fail_gem:
+   nvkmd_nvrm_pdev_gem_unref(pdev, gem_handle);
+   return result;
 }
 
 static void
@@ -197,6 +453,8 @@ nvkmd_nvrm_mem_free(struct nvkmd_mem *_mem)
 
    nvkmd_va_free(mem->base.va);
    nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_device, mem->h_mem);
+   if (mem->gem_handle)
+      nvkmd_nvrm_pdev_gem_unref(pdev, mem->gem_handle);
    FREE(mem);
 }
 
@@ -355,12 +613,26 @@ nvkmd_nvrm_mem_overmap(struct nvkmd_mem *_mem,
 }
 
 static VkResult
-nvkmd_nvrm_mem_export_dma_buf(struct nvkmd_mem *mem,
+nvkmd_nvrm_mem_export_dma_buf(struct nvkmd_mem *_mem,
                               struct vk_object_base *log_obj,
                               int *fd_out)
 {
-   return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
-                    "nvrm: dma-buf export is not implemented yet");
+   struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_mem->dev->pdev);
+
+   /* NVK only exports memory allocated with NVKMD_MEM_SHARED */
+   if (mem->gem_handle == 0) {
+      return vk_errorf(log_obj, VK_ERROR_TOO_MANY_OBJECTS,
+                       "nvrm: memory was not allocated as shared");
+   }
+
+   if (drmPrimeHandleToFD(pdev->render_fd, mem->gem_handle,
+                          DRM_CLOEXEC | DRM_RDWR, fd_out)) {
+      return vk_errorf(log_obj, VK_ERROR_TOO_MANY_OBJECTS,
+                       "nvrm: PRIME export failed: %m");
+   }
+
+   return VK_SUCCESS;
 }
 
 static uint32_t
