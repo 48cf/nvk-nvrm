@@ -870,6 +870,7 @@ nvk_get_device_features(const struct nv_device_info *info,
 static void
 nvk_get_device_properties(const struct nvk_instance *instance,
                           const struct nv_device_info *info,
+                          uint32_t bind_align_B,
                           struct vk_properties *properties)
 {
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
@@ -1267,7 +1268,8 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .nativeUnalignedPerformance = true,
 
       /* VK_EXT_map_memory_placed */
-      .minPlacedMemoryMapAlignment = os_page_size,
+      /* Allocations are padded to bind_align_B, and so are their maps */
+      .minPlacedMemoryMapAlignment = MAX2(os_page_size, bind_align_B),
 
       /* VK_EXT_multi_draw */
       .maxMultiDrawCount = UINT32_MAX,
@@ -1613,7 +1615,8 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
                            &supported_features);
 
    struct vk_properties properties;
-   nvk_get_device_properties(instance, &nvkmd->dev_info, &properties);
+   nvk_get_device_properties(instance, &nvkmd->dev_info,
+                             nvkmd->bind_align_B, &properties);
 
    if (nvkmd->drm.render_dev) {
       properties.drmHasRender = true;
