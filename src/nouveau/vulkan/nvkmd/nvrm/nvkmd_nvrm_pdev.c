@@ -516,13 +516,13 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
       .has_dma_buf = false,
       .has_get_vram_used = false,
       .has_alloc_tiled = false,
-      .has_map_fixed = false,
-      .has_overmap = false,
+      .has_map_fixed = true,
+      .has_overmap = true,
       .has_compression = false,
    };
 
-   /* VRAM is allocated and mapped with 64K pages.  Sysmem uses 4K pages but
-    * nothing gets bound at finer than device granularity anyway.
+   /* Like nouveau, binds may be 4K-granular.  VRAM is still allocated with
+    * 64K pages and mapped with 64K PTEs whenever a bind is 64K-aligned.
     */
    pdev->base.bind_align_B = 64 * 1024;
 

@@ -82,19 +82,30 @@ VkResult nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
 #define NVKMD_NVRM_REPLAY_HEAP_END ((uint64_t)1 << 39)
 #define NVKMD_NVRM_VA_END NVKMD_NVRM_REPLAY_HEAP_END
 
+/* Sparse VAs each get their own RM sparse reservation, which can't overlap
+ * the big lazy ones, so they come from a dedicated slice of the heap.
+ */
+#define NVKMD_NVRM_SPARSE_START ((uint64_t)1 << 37)
+#define NVKMD_NVRM_SPARSE_END NVKMD_NVRM_HEAP_END
+
+/* RM places sparse reservations at PDE (2 MiB) granularity */
+#define NVKMD_NVRM_SPARSE_ALIGN_B ((uint64_t)2 << 20)
+#define NVKMD_NVRM_BIG_PAGE_B ((uint64_t)64 * 1024)
+
 struct nvkmd_nvrm_dev {
    struct nvkmd_dev base;
 
    /* FERMI_VASPACE_A for this device */
    nvrm_handle h_vaspace;
-   /* NV50_MEMORY_VIRTUAL objects reserving [HEAP_START, GSP_HOLE_START)
-    * and [GSP_HOLE_END, VA_END) in h_vaspace.  All mappings go through one
-    * of these.
+   /* Lazy NV50_MEMORY_VIRTUAL objects reserving [HEAP_START,
+    * GSP_HOLE_START), [GSP_HOLE_END, SPARSE_START) and [REPLAY_HEAP_START,
+    * VA_END) in h_vaspace.  Non-sparse mappings go through one of these.
     */
-   nvrm_handle h_virt_lo, h_virt_hi;
+   nvrm_handle h_virt_lo, h_virt_mid, h_virt_replay;
 
    simple_mtx_t heap_mutex;
    struct util_vma_heap heap;
+   struct util_vma_heap sparse_heap;
    struct util_vma_heap replay_heap;
 };
 
@@ -102,6 +113,10 @@ NVKMD_DECL_SUBCLASS(dev, nvrm);
 
 nvrm_handle nvkmd_nvrm_dev_virt_for_addr(struct nvkmd_nvrm_dev *dev,
                                         uint64_t addr);
+
+uint32_t nvkmd_nvrm_dev_reserve_va(struct nvkmd_nvrm_dev *dev,
+                                   uint64_t start, uint64_t end,
+                                   bool sparse, nvrm_handle *h_out);
 
 VkResult nvkmd_nvrm_create_dev(struct nvkmd_pdev *pdev,
                                struct vk_object_base *log_obj,
@@ -141,6 +156,14 @@ VkResult nvkmd_nvrm_import_dma_buf(struct nvkmd_dev *dev,
 
 struct nvkmd_nvrm_va {
    struct nvkmd_va base;
+
+   /* For sparse VAs, the NV50_MEMORY_VIRTUAL (SPARSE) reserving exactly
+    * this VA.  0 otherwise.
+    */
+   nvrm_handle h_virt;
+
+   /* How much of the heap this VA occupies (size_B, or more for sparse) */
+   uint64_t heap_size_B;
 };
 
 NVKMD_DECL_SUBCLASS(va, nvrm);

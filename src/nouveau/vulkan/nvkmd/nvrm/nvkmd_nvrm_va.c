@@ -6,6 +6,7 @@
 #include "nvkmd_nvrm.h"
 
 #include "util/bitscan.h"
+#include "util/macros.h"
 #include "vk_log.h"
 
 #include <inttypes.h>
@@ -17,6 +18,28 @@
 #include "nvstatus.h"
 #include "nv_escape.h"
 
+/* Sparse VAs (including capture/replay ones) come from the sparse heap,
+ * everything else from the general or replay heap.
+ */
+static struct util_vma_heap *
+heap_for_flags(struct nvkmd_nvrm_dev *dev, enum nvkmd_va_flags flags,
+               uint64_t *start_out, uint64_t *end_out)
+{
+   if (flags & NVKMD_VA_SPARSE) {
+      *start_out = NVKMD_NVRM_SPARSE_START;
+      *end_out = NVKMD_NVRM_SPARSE_END;
+      return &dev->sparse_heap;
+   } else if (flags & NVKMD_VA_REPLAY) {
+      *start_out = NVKMD_NVRM_REPLAY_HEAP_START;
+      *end_out = NVKMD_NVRM_REPLAY_HEAP_END;
+      return &dev->replay_heap;
+   } else {
+      *start_out = NVKMD_NVRM_HEAP_START;
+      *end_out = NVKMD_NVRM_SPARSE_START;
+      return &dev->heap;
+   }
+}
+
 static VkResult MUST_CHECK
 alloc_heap_addr_locked(struct nvkmd_nvrm_dev *dev,
                        struct vk_object_base *log_obj,
@@ -24,16 +47,17 @@ alloc_heap_addr_locked(struct nvkmd_nvrm_dev *dev,
                        uint64_t size_B, uint64_t align_B,
                        uint64_t fixed_addr, uint64_t *addr_out)
 {
+   uint64_t start, end;
+   struct util_vma_heap *heap = heap_for_flags(dev, flags, &start, &end);
+
    if (flags & NVKMD_VA_ALLOC_FIXED) {
       assert(flags & NVKMD_VA_REPLAY);
 
-      if (fixed_addr < NVKMD_NVRM_REPLAY_HEAP_START ||
-          fixed_addr >= NVKMD_NVRM_REPLAY_HEAP_END) {
+      if (fixed_addr < start || fixed_addr >= end) {
          return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                           "Capture address 0x%" PRIx64 " not in the replay "
                           "heap address range [0x%" PRIx64 ", 0x%" PRIx64 ")",
-                          fixed_addr, NVKMD_NVRM_REPLAY_HEAP_START,
-                          NVKMD_NVRM_REPLAY_HEAP_END);
+                          fixed_addr, start, end);
       }
 
       if (fixed_addr & (align_B - 1)) {
@@ -41,15 +65,13 @@ alloc_heap_addr_locked(struct nvkmd_nvrm_dev *dev,
                           "Unaligned capture address: 0x%" PRIx64, fixed_addr);
       }
 
-      if (!util_vma_heap_alloc_addr(&dev->replay_heap, fixed_addr, size_B)) {
+      if (!util_vma_heap_alloc_addr(heap, fixed_addr, size_B)) {
          return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                           "Replay address collision: 0x%" PRIx64, fixed_addr);
       }
 
       *addr_out = fixed_addr;
    } else {
-      struct util_vma_heap *heap = (flags & NVKMD_VA_REPLAY) ?
-                                   &dev->replay_heap : &dev->heap;
       *addr_out = util_vma_heap_alloc(heap, size_B, align_B);
       if (*addr_out == 0)
          return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -63,12 +85,19 @@ static void
 free_heap_addr(struct nvkmd_nvrm_dev *dev, enum nvkmd_va_flags flags,
                uint64_t addr, uint64_t size_B)
 {
+   uint64_t start, end;
    simple_mtx_lock(&dev->heap_mutex);
-   if (flags & NVKMD_VA_REPLAY)
-      util_vma_heap_free(&dev->replay_heap, addr, size_B);
-   else
-      util_vma_heap_free(&dev->heap, addr, size_B);
+   util_vma_heap_free(heap_for_flags(dev, flags, &start, &end), addr, size_B);
    simple_mtx_unlock(&dev->heap_mutex);
+}
+
+static nvrm_handle
+va_virt(struct nvkmd_nvrm_va *va, uint64_t addr)
+{
+   if (va->h_virt)
+      return va->h_virt;
+
+   return nvkmd_nvrm_dev_virt_for_addr(nvkmd_nvrm_dev(va->base.dev), addr);
 }
 
 VkResult
@@ -81,27 +110,34 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_dev);
    VkResult result;
 
-   /* TODO: sparse needs its own NVOS32_ALLOC_FLAGS_SPARSE reservations,
-    * carved out of a range our big lazy reservations don't cover.
-    */
-   if (flags & NVKMD_VA_SPARSE) {
-      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "nvrm: sparse VA is not implemented yet");
-   }
-
    struct nvkmd_nvrm_va *va = CALLOC_STRUCT(nvkmd_nvrm_va);
    if (va == NULL)
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* Callers bind exactly size_B (rounded to their alignment), so only
+    * round the size to that.  The start is always 64K-aligned, though: RM
+    * rejects overlapping mappings at the source memory's page size, so two
+    * VAs must never share a 64K window.
+    */
    const uint32_t min_align_B = _dev->pdev->bind_align_B;
    assert(util_is_power_of_two_or_zero64(align_B));
    align_B = MAX2(align_B, min_align_B);
+   if (flags & NVKMD_VA_SPARSE)
+      align_B = MAX2(align_B, NVKMD_NVRM_BIG_PAGE_B);
    size_B = align64(size_B, align_B);
+   uint64_t addr_align_B = MAX2(align_B, NVKMD_NVRM_BIG_PAGE_B);
+   uint64_t heap_size_B = size_B;
+   if (flags & NVKMD_VA_SPARSE) {
+      addr_align_B = MAX2(addr_align_B, NVKMD_NVRM_SPARSE_ALIGN_B);
+      heap_size_B = align64(size_B, NVKMD_NVRM_SPARSE_ALIGN_B);
+   }
 
    assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
 
    simple_mtx_lock(&dev->heap_mutex);
-   result = alloc_heap_addr_locked(dev, log_obj, flags, size_B, align_B,
+   result = alloc_heap_addr_locked(dev, log_obj, flags, heap_size_B,
+                                   (flags & NVKMD_VA_ALLOC_FIXED) ?
+                                   align_B : addr_align_B,
                                    fixed_addr, &va->base.addr);
    simple_mtx_unlock(&dev->heap_mutex);
    if (result != VK_SUCCESS) {
@@ -109,11 +145,25 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
       return result;
    }
 
+   if (flags & NVKMD_VA_SPARSE) {
+      uint32_t st = nvkmd_nvrm_dev_reserve_va(dev, va->base.addr,
+                                              va->base.addr + heap_size_B,
+                                              true, &va->h_virt);
+      if (st != NV_OK) {
+         free_heap_addr(dev, flags, va->base.addr, heap_size_B);
+         FREE(va);
+         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "nvrm: sparse VA reservation failed: %s",
+                          nvkmd_nvrm_status_str(st));
+      }
+   }
+
    va->base.ops = &nvkmd_nvrm_va_ops;
    va->base.dev = &dev->base;
    va->base.flags = flags;
    va->base.pte_kind = pte_kind;
    va->base.size_B = size_B;
+   va->heap_size_B = heap_size_B;
 
    *va_out = &va->base;
 
@@ -121,9 +171,9 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
 }
 
 static uint32_t
-nvrm_unmap_dma(struct nvkmd_nvrm_dev *dev, uint64_t addr, uint64_t range_B)
+nvrm_unmap_dma(struct nvkmd_nvrm_va *va, uint64_t addr, uint64_t range_B)
 {
-   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(va->base.dev->pdev);
 
    /* A non-zero size unmaps (and splits) every mapping overlapping the
     * range, so this works for arbitrary sub-ranges of earlier binds.
@@ -131,7 +181,7 @@ nvrm_unmap_dma(struct nvkmd_nvrm_dev *dev, uint64_t addr, uint64_t range_B)
    NVOS47_PARAMETERS p = {
       .hClient = pdev->h_client,
       .hDevice = pdev->h_device,
-      .hDma = nvkmd_nvrm_dev_virt_for_addr(dev, addr),
+      .hDma = va_virt(va, addr),
       .dmaOffset = addr,
       .size = range_B,
    };
@@ -149,12 +199,19 @@ nvkmd_nvrm_va_free(struct nvkmd_va *_va)
    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_va->dev);
    struct nvkmd_nvrm_va *va = nvkmd_nvrm_va(_va);
 
-   /* Drop whatever is still bound.  RM reports an error if nothing was
-    * mapped in the range, which is fine.
-    */
-   nvrm_unmap_dma(dev, va->base.addr, va->base.size_B);
+   if (va->h_virt) {
+      /* Freeing the reservation drops all mappings in it */
+      struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_device,
+                      va->h_virt);
+   } else {
+      /* Drop whatever is still bound.  RM reports an error if nothing was
+       * mapped in the range, which is fine.
+       */
+      nvrm_unmap_dma(va, va->base.addr, va->base.size_B);
+   }
 
-   free_heap_addr(dev, va->base.flags, va->base.addr, va->base.size_B);
+   free_heap_addr(dev, va->base.flags, va->base.addr, va->heap_size_B);
    FREE(va);
 }
 
@@ -176,7 +233,11 @@ nvkmd_nvrm_va_bind_mem(struct nvkmd_va *_va,
    uint32_t flags = DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE) |
                     DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE);
    if (mem->is_vram) {
-      flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+      /* VRAM has 64K physical pages; use 64K PTEs when the bind allows */
+      const bool big = ((addr | mem_offset_B | range_B) &
+                        (NVKMD_NVRM_BIG_PAGE_B - 1)) == 0;
+      flags |= big ? DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG)
+                   : DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
    } else {
       /* Without this, sysmem PTEs are non-coherent (not snooped) */
       flags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB) |
@@ -188,7 +249,7 @@ nvkmd_nvrm_va_bind_mem(struct nvkmd_va *_va,
    NVOS46_PARAMETERS p = {
       .hClient = pdev->h_client,
       .hDevice = pdev->h_device,
-      .hDma = nvkmd_nvrm_dev_virt_for_addr(dev, addr),
+      .hDma = va_virt(nvkmd_nvrm_va(_va), addr),
       .hMemory = mem->h_mem,
       .offset = mem_offset_B,
       .length = range_B,
@@ -219,14 +280,12 @@ nvkmd_nvrm_va_unbind(struct nvkmd_va *_va,
                      uint64_t va_offset_B,
                      uint64_t range_B)
 {
-   struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_va->dev);
-
-   uint32_t st = nvrm_unmap_dma(dev, _va->addr + va_offset_B, range_B);
-   if (st != NV_OK) {
-      return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
-                       "nvrm: UNMAP_MEMORY_DMA failed: %s",
-                       nvkmd_nvrm_status_str(st));
-   }
+   /* Unbinding a range with nothing mapped in it is valid in Vulkan (and
+    * happens a lot with sparse), but RM reports it as an error.  RM has no
+    * way to tell us "partially mapped", so treat any failure as "nothing
+    * was there".
+    */
+   nvrm_unmap_dma(nvkmd_nvrm_va(_va), _va->addr + va_offset_B, range_B);
 
    return VK_SUCCESS;
 }

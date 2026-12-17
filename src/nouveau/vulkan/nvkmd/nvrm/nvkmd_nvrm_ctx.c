@@ -24,6 +24,7 @@
 #include "class/cl9067.h"
 #include "class/cla06c.h"
 #include "class/clb0b5sw.h"
+#include "ctrl/ctrl2080/ctrl2080ce.h"
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
 #include "ctrl/ctrlc36f.h"
@@ -116,6 +117,11 @@ nvkmd_nvrm_bind_ctx_bind(struct nvkmd_ctx *ctx,
       const struct nvkmd_ctx_bind *b = &binds[i];
       VkResult result;
       if (b->op == NVKMD_BIND_OP_BIND) {
+         /* Queue binds replace whatever was bound before, but RM refuses
+          * to map over existing mappings.  Unbinding an empty range fails,
+          * which is fine.
+          */
+         b->va->ops->unbind(b->va, NULL, b->va_offset_B, b->range_B);
          result = b->va->ops->bind_mem(b->va, log_obj, b->va_offset_B,
                                        b->mem, b->mem_offset_B, b->range_B);
       } else {
@@ -452,6 +458,47 @@ query_grce(struct nvkmd_nvrm_pdev *pdev, uint32_t gpfifo_cls,
    return st;
 }
 
+/* Picks an async (non-GR) copy engine for copy-only contexts.  Those can't
+ * share a GR channel's GRCE: the channel's host WFI only waits for GR, so
+ * fences on it could signal before the copies land.
+ */
+static uint32_t
+query_async_ce(struct nvkmd_nvrm_pdev *pdev, uint32_t *engine_out)
+{
+   NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS *engines =
+      calloc(1, sizeof(*engines));
+   if (engines == NULL)
+      return NV_ERR_NO_MEMORY;
+
+   uint32_t st = nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client,
+                                    pdev->h_subdevice,
+                                    NV2080_CTRL_CMD_GPU_GET_ENGINES_V2,
+                                    engines, sizeof(*engines));
+   if (st == NV_OK)
+      st = NV_ERR_NOT_SUPPORTED;
+
+   for (uint32_t i = 0; i < engines->engineCount; i++) {
+      const uint32_t engine = engines->engineList[i];
+      if (!NV2080_ENGINE_TYPE_IS_COPY(engine))
+         continue;
+
+      NV2080_CTRL_CE_GET_CAPS_V2_PARAMS caps = { .ceEngineType = engine };
+      if (nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice,
+                             NV2080_CTRL_CMD_CE_GET_CAPS_V2,
+                             &caps, sizeof(caps)) != NV_OK)
+         continue;
+      if (NV2080_CTRL_CE_GET_CAP(caps.capsTbl, NV2080_CTRL_CE_CAPS_CE_GRCE))
+         continue;
+
+      *engine_out = engine;
+      st = NV_OK;
+      break;
+   }
+
+   free(engines);
+   return st;
+}
+
 static VkResult
 create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
                 enum nvkmd_engines engines, struct nvkmd_ctx **ctx_out)
@@ -499,9 +546,21 @@ create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    for (uint32_t i = 0; i < 512 / 4; i++)
       userd(ctx)[i] = 0;
 
+   /* Copy-only contexts run on an async CE, everything else on GR (with
+    * copies going to its GRCE).
+    */
+   uint32_t engine_type = NV2080_ENGINE_TYPE_GR0;
+   if (engines == NVKMD_ENGINE_COPY) {
+      st = query_async_ce(pdev, &engine_type);
+      if (st != NV_OK) {
+         result = CTX_RM_ERR(log_obj, st, "finding an async copy engine");
+         goto fail;
+      }
+   }
+
    NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS tsg = {
       .hVASpace = dev->h_vaspace,
-      .engineType = NV2080_ENGINE_TYPE_GR0,
+      .engineType = engine_type,
    };
    ctx->h_tsg = nvkmd_nvrm_alloc_handle(pdev);
    st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client, pdev->h_device,
@@ -513,17 +572,21 @@ create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       goto fail;
    }
 
-   NV_CTXSHARE_ALLOCATION_PARAMETERS ctxshare = {
-      .hVASpace = dev->h_vaspace,
-      .flags = NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC,
-   };
-   ctx->h_ctxshare = nvkmd_nvrm_alloc_handle(pdev);
-   st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client, ctx->h_tsg,
-                         &ctx->h_ctxshare, FERMI_CONTEXT_SHARE_A,
-                         &ctxshare, sizeof(ctxshare));
-   if (st != NV_OK) {
-      result = CTX_RM_ERR(log_obj, st, "alloc FERMI_CONTEXT_SHARE_A");
-      goto fail;
+   /* Subcontexts only exist on GR; CE channels use the TSG's VA space */
+   if (engine_type == NV2080_ENGINE_TYPE_GR0) {
+      NV_CTXSHARE_ALLOCATION_PARAMETERS ctxshare = {
+         .hVASpace = dev->h_vaspace,
+         .flags = NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_SYNC,
+      };
+      ctx->h_ctxshare = nvkmd_nvrm_alloc_handle(pdev);
+      st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client, ctx->h_tsg,
+                            &ctx->h_ctxshare, FERMI_CONTEXT_SHARE_A,
+                            &ctxshare, sizeof(ctxshare));
+      if (st != NV_OK) {
+         ctx->h_ctxshare = 0;
+         result = CTX_RM_ERR(log_obj, st, "alloc FERMI_CONTEXT_SHARE_A");
+         goto fail;
+      }
    }
 
    NV_CHANNEL_ALLOC_PARAMS *chan = calloc(1, sizeof(*chan));
@@ -537,7 +600,7 @@ create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    chan->hContextShare = ctx->h_ctxshare;
    chan->hUserdMemory[0] = nvkmd_nvrm_mem(ctx->userd_mem)->h_mem;
    chan->userdOffset[0] = 0;
-   chan->engineType = NV2080_ENGINE_TYPE_GR0;
+   chan->engineType = engine_type;
 
    ctx->h_channel = nvkmd_nvrm_alloc_handle(pdev);
    st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client, ctx->h_tsg,
@@ -571,11 +634,15 @@ create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       void *params = NULL;
       uint32_t params_size = 0;
       if (objs[i].engine == NVKMD_ENGINE_COPY) {
-         /* On a GR channel RM routes CE classes to the GR's partner CE */
-         st = query_grce(pdev, info->cls_gpfifo, &ce.engineType);
-         if (st != NV_OK) {
-            result = CTX_RM_ERR(log_obj, st, "GET_ENGINE_PARTNERLIST");
-            goto fail;
+         if (engine_type == NV2080_ENGINE_TYPE_GR0) {
+            /* On a GR channel RM routes CE classes to the GR's partner CE */
+            st = query_grce(pdev, info->cls_gpfifo, &ce.engineType);
+            if (st != NV_OK) {
+               result = CTX_RM_ERR(log_obj, st, "GET_ENGINE_PARTNERLIST");
+               goto fail;
+            }
+         } else {
+            ce.engineType = engine_type;
          }
          params = &ce;
          params_size = sizeof(ce);

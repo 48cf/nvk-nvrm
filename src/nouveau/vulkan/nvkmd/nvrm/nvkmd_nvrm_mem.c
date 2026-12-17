@@ -88,6 +88,16 @@ nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    bool vram = !(flags & NVKMD_MEM_GART) &&
                pdev->base.dev_info.vram_size_B > 0;
 
+   /* CPU maps of VRAM go through BAR1, and RM keeps them pinned for the
+    * mapping's lifetime.  Without resizable BAR that's only 256 MiB shared
+    * by every process, so mappable LOCAL memory (NVK's internal heaps,
+    * pushbufs, ...) goes to sysmem instead.  Explicit VRAM requests (the
+    * host-visible VRAM memory type) still get VRAM.
+    */
+   if (vram && (flags & NVKMD_MEM_LOCAL) && (flags & NVKMD_MEM_CAN_MAP) &&
+       pdev->base.dev_info.bar_size_B < pdev->base.dev_info.vram_size_B)
+      vram = false;
+
    /* Discrete GPU: sysmem maps are cached+snooped, VRAM maps are WC.  Both
     * are coherent from Vulkan's point of view.
     */
@@ -193,6 +203,9 @@ nvkmd_nvrm_mem_free(struct nvkmd_mem *_mem)
 static uint64_t
 nvrm_map_size(const struct nvkmd_nvrm_mem *mem)
 {
+   /* NVK sub-allocates from the whole (padded) size_B, so map all of it.
+    * minPlacedMemoryMapAlignment tells apps about the padding.
+    */
    return align64(mem->base.size_B, NVKMD_NVRM_SYSMEM_PAGE_B);
 }
 
@@ -209,8 +222,6 @@ nvkmd_nvrm_mem_map(struct nvkmd_mem *_mem,
 {
    struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_mem->dev->pdev);
-
-   assert(!(map_flags & NVKMD_MEM_MAP_FIXED));
 
    char path[32];
    if (mem->is_vram)
@@ -230,7 +241,7 @@ nvkmd_nvrm_mem_map(struct nvkmd_mem *_mem,
          .hDevice = pdev->h_device,
          .hMemory = mem->h_mem,
          .offset = 0,
-         .length = mem->base.size_B,
+         .length = nvrm_map_size(mem),
          .flags = DRF_DEF(OS33, _FLAGS, _ACCESS, _READ_WRITE),
       },
       .fd = map_fd,
@@ -251,7 +262,12 @@ nvkmd_nvrm_mem_map(struct nvkmd_mem *_mem,
    if (map_flags & NVKMD_MEM_MAP_WR)
       prot |= PROT_WRITE;
 
-   void *map = mmap(NULL, nvrm_map_size(mem), prot, MAP_SHARED, map_fd, 0);
+   int mmap_flags = MAP_SHARED;
+   if (map_flags & NVKMD_MEM_MAP_FIXED)
+      mmap_flags |= MAP_FIXED;
+
+   void *map = mmap(fixed_addr, nvrm_map_size(mem), prot, mmap_flags,
+                    map_fd, 0);
    /* The mapping holds its own reference to the file */
    close(map_fd);
 
@@ -303,15 +319,39 @@ nvkmd_nvrm_mem_unmap(struct nvkmd_mem *_mem,
    *cookie = 0;
 }
 
+/* Replaces a (client) mapping with an inaccessible anonymous one, keeping
+ * the address range reserved (VK_EXT_map_memory_placed).
+ */
 static VkResult
-nvkmd_nvrm_mem_overmap(struct nvkmd_mem *mem,
+nvkmd_nvrm_mem_overmap(struct nvkmd_mem *_mem,
                        struct vk_object_base *log_obj,
                        enum nvkmd_mem_map_flags flags,
                        void *map)
 {
-   /* kmd_info.has_overmap is false, so NVK never calls this */
-   return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
-                    "nvrm: overmap is not supported");
+   struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_mem->dev->pdev);
+
+   void *new_map = mmap(map, nvrm_map_size(mem), PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+   if (new_map == MAP_FAILED) {
+      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
+                       "Failed to map over original mapping");
+   }
+   assert(new_map == map);
+
+   /* The CPU mapping is gone; release RM's side of it too */
+   uint64_t *cookie = (flags & NVKMD_MEM_MAP_CLIENT) ?
+                      &mem->client_map_cookie : &mem->map_cookie;
+   NVOS34_PARAMETERS u = {
+      .hClient = pdev->h_client,
+      .hDevice = pdev->h_device,
+      .hMemory = mem->h_mem,
+      .pLinearAddress = (NvP64)(uintptr_t)*cookie,
+   };
+   nvkmd_nvrm_ioctl(pdev->ctl_fd, NV_ESC_RM_UNMAP_MEMORY, &u, sizeof(u));
+   *cookie = 0;
+
+   return VK_SUCCESS;
 }
 
 static VkResult

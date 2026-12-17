@@ -18,19 +18,23 @@
 
 #define NVKMD_NVRM_OWNER 0x4e564b31 /* 'NVK1' */
 
-static uint32_t
-reserve_va(struct nvkmd_nvrm_dev *dev, uint64_t start, uint64_t end,
-           nvrm_handle *h_out)
+uint32_t
+nvkmd_nvrm_dev_reserve_va(struct nvkmd_nvrm_dev *dev,
+                          uint64_t start, uint64_t end,
+                          bool sparse, nvrm_handle *h_out)
 {
    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
 
-   /* LAZY: don't reserve page tables for the whole range up front */
+   /* LAZY: don't reserve page tables for the whole range up front.
+    * SPARSE: unmapped pages read zero instead of faulting.  RM drops LAZY
+    * for sparse reservations, so those should stay small.
+    */
    NV_MEMORY_ALLOCATION_PARAMS params = {
       .owner = NVKMD_NVRM_OWNER,
       .type = NVOS32_TYPE_IMAGE,
       .flags = NVOS32_ALLOC_FLAGS_VIRTUAL |
                NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE |
-               NVOS32_ALLOC_FLAGS_LAZY,
+               (sparse ? NVOS32_ALLOC_FLAGS_SPARSE : NVOS32_ALLOC_FLAGS_LAZY),
       .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT),
       .offset = start,
       .size = end - start,
@@ -54,8 +58,15 @@ nvkmd_nvrm_dev_virt_for_addr(struct nvkmd_nvrm_dev *dev, uint64_t addr)
    assert(addr >= NVKMD_NVRM_HEAP_START && addr < NVKMD_NVRM_VA_END);
    assert(addr < NVKMD_NVRM_GSP_HOLE_START ||
           addr >= NVKMD_NVRM_GSP_HOLE_END);
+   assert(addr < NVKMD_NVRM_SPARSE_START ||
+          addr >= NVKMD_NVRM_SPARSE_END);
 
-   return addr < NVKMD_NVRM_GSP_HOLE_START ? dev->h_virt_lo : dev->h_virt_hi;
+   if (addr < NVKMD_NVRM_GSP_HOLE_START)
+      return dev->h_virt_lo;
+   else if (addr < NVKMD_NVRM_SPARSE_START)
+      return dev->h_virt_mid;
+   else
+      return dev->h_virt_replay;
 }
 
 static void
@@ -63,9 +74,12 @@ nvrm_dev_free_objects(struct nvkmd_nvrm_dev *dev)
 {
    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
 
-   if (dev->h_virt_hi)
+   if (dev->h_virt_replay)
       nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client,
-                      pdev->h_device, dev->h_virt_hi);
+                      pdev->h_device, dev->h_virt_replay);
+   if (dev->h_virt_mid)
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client,
+                      pdev->h_device, dev->h_virt_mid);
    if (dev->h_virt_lo)
       nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client,
                       pdev->h_device, dev->h_virt_lo);
@@ -112,11 +126,17 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
       goto fail;
    }
 
-   st = reserve_va(dev, NVKMD_NVRM_HEAP_START, NVKMD_NVRM_GSP_HOLE_START,
-                   &dev->h_virt_lo);
+   st = nvkmd_nvrm_dev_reserve_va(dev, NVKMD_NVRM_HEAP_START,
+                                  NVKMD_NVRM_GSP_HOLE_START, false,
+                                  &dev->h_virt_lo);
    if (st == NV_OK)
-      st = reserve_va(dev, NVKMD_NVRM_GSP_HOLE_END, NVKMD_NVRM_VA_END,
-                      &dev->h_virt_hi);
+      st = nvkmd_nvrm_dev_reserve_va(dev, NVKMD_NVRM_GSP_HOLE_END,
+                                     NVKMD_NVRM_SPARSE_START, false,
+                                     &dev->h_virt_mid);
+   if (st == NV_OK)
+      st = nvkmd_nvrm_dev_reserve_va(dev, NVKMD_NVRM_REPLAY_HEAP_START,
+                                     NVKMD_NVRM_VA_END, false,
+                                     &dev->h_virt_replay);
    if (st != NV_OK) {
       result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
                          "nvrm: reserving GPU VA failed: %s",
@@ -127,7 +147,9 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
    simple_mtx_init(&dev->heap_mutex, mtx_plain);
 
    util_vma_heap_init(&dev->heap, NVKMD_NVRM_HEAP_START,
-                      NVKMD_NVRM_HEAP_END - NVKMD_NVRM_HEAP_START);
+                      NVKMD_NVRM_SPARSE_START - NVKMD_NVRM_HEAP_START);
+   util_vma_heap_init(&dev->sparse_heap, NVKMD_NVRM_SPARSE_START,
+                      NVKMD_NVRM_SPARSE_END - NVKMD_NVRM_SPARSE_START);
    /* Keep allocations out of the GSP-RM hole */
    ASSERTED bool hole_ok =
       util_vma_heap_alloc_addr(&dev->heap, NVKMD_NVRM_GSP_HOLE_START,
@@ -156,6 +178,7 @@ nvkmd_nvrm_dev_destroy(struct nvkmd_dev *_dev)
    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_dev);
 
    util_vma_heap_finish(&dev->heap);
+   util_vma_heap_finish(&dev->sparse_heap);
    util_vma_heap_finish(&dev->replay_heap);
    simple_mtx_destroy(&dev->heap_mutex);
 
