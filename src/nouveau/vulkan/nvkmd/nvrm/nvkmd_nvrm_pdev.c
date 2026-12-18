@@ -518,6 +518,16 @@ nvkmd_nvrm_try_create_pdev(struct _drmDevice *drm_device,
 
    pdev->base.ops = &nvkmd_nvrm_pdev_ops;
    pdev->base.debug_flags = debug_flags;
+   NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS ss = { 0 };
+   if (nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice,
+                          NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT,
+                          &ss, sizeof(ss)) == NV_OK) {
+      pdev->semsurf_supported = true;
+      pdev->semsurf_64bit = ss.caps &
+         NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_CAPS_64BIT_SEMAPHORES_SUPPORTED;
+      pdev->semsurf_max_submitted_offset = ss.maxSubmittedSemaphoreValueOffset;
+   }
+
    pdev->base.kmd_info = (struct nvkmd_info) {
       .has_dma_buf = true,
       .has_get_vram_used = false,

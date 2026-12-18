@@ -64,6 +64,11 @@ struct nvkmd_nvrm_pdev {
     */
    simple_mtx_t gem_mutex;
    struct hash_table_u64 *gem_refs;
+
+   /* NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT */
+   bool semsurf_supported;
+   bool semsurf_64bit;
+   uint64_t semsurf_max_submitted_offset;
 };
 
 NVKMD_DECL_SUBCLASS(pdev, nvrm);
@@ -228,6 +233,16 @@ struct nvkmd_nvrm_exec_ctx {
    uint32_t kicked_put;
 
    uint64_t seqno_submitted;
+
+   /* GPU-side signaling: an RM semaphore surface (slot 0 tracks the
+    * seqno) bound to the channel's non-stall interrupt, and the nvidia-drm
+    * fence context on render_fd that turns "seqno >= N" into dma-fences.
+    * h_fence_ctx == 0 means we fall back to signaling on the CPU.
+    */
+   struct nvkmd_mem *semsurf_mem;
+   nvrm_handle h_semsurf;
+   uint32_t semsurf_notify_index;
+   uint32_t h_fence_ctx;
 };
 
 NVKMD_DECL_SUBCLASS(ctx, nvrm_exec);

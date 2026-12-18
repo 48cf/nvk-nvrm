@@ -11,6 +11,9 @@
 #include "util/log.h"
 
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <stdlib.h>
 #include <time.h>
 #include <xf86drm.h>
 
@@ -24,12 +27,62 @@
 #include "class/cl9067.h"
 #include "class/cla06c.h"
 #include "class/clb0b5sw.h"
+#include "class/cl00da.h"
+#include "ctrl/ctrl00da.h"
 #include "ctrl/ctrl2080/ctrl2080ce.h"
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
 #include "ctrl/ctrlc36f.h"
 
 #define NVKMD_NVRM_MAX_SYNCS 64
+
+/* nvidia-drm semaphore surface fences (nv_drm_common_ioctl.h,
+ * nvkms-kapi-private.h)
+ */
+#define DRM_NVIDIA_SEMSURF_FENCE_CTX_CREATE         0x14
+#define DRM_NVIDIA_SEMSURF_FENCE_CREATE             0x15
+#define DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT  0x1d
+
+struct drm_nvidia_semsurf_fence_ctx_create_params {
+   uint64_t index;
+   uint64_t nvkms_params_ptr;
+   uint64_t nvkms_params_size;
+   uint32_t handle;
+   uint32_t __pad;
+};
+
+struct drm_nvidia_semsurf_fence_create_params {
+   uint32_t fence_context_handle;
+   uint32_t timeout_value_ms;
+   uint64_t wait_value;
+   int32_t fd;
+   uint32_t __pad;
+};
+
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+   uint32_t fence_context_handle;
+   uint32_t syncobj_handle;
+   uint64_t wait_value;
+   uint64_t syncobj_point;
+};
+
+struct NvKmsKapiPrivImportSemaphoreSurfaceParams {
+   NvHandle hClient;
+   NvHandle hSemaphoreSurface;
+   NvU64 semaphoreSurfaceSize;
+};
+
+#define DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CTX_CREATE \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_FENCE_CTX_CREATE, \
+            struct drm_nvidia_semsurf_fence_ctx_create_params)
+#define DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_FENCE_CREATE, \
+            struct drm_nvidia_semsurf_fence_create_params)
+#define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
+   DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+           struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+
+#define SEMSURF_SIZE_B 4096
 
 static int
 render_fd(struct nvkmd_ctx *ctx)
@@ -157,11 +210,11 @@ const struct nvkmd_ctx_ops nvkmd_nvrm_bind_ctx_ops = {
  *               the GPU has consumed it.
  */
 
-#define RING_SIZE_B     (128 * 1024)
+#define RING_SIZE_B     (256 * 1024)
 #define SEM_OFF         0x0
 #define GPFIFO_OFF      0x1000
 #define FENCE_OFF       0x4000
-#define FENCE_SLOT_B    64
+#define FENCE_SLOT_B    128
 
 static_assert(GPFIFO_OFF + NVKMD_NVRM_GPFIFO_ENTRIES * 8 <= FENCE_OFF,
               "GPFIFO overlaps fence slots");
@@ -180,6 +233,9 @@ static_assert((NVKMD_NVRM_GPFIFO_ENTRIES &
 #define SEM_EXECUTE_RELEASE_WFI_64BIT \
    (0x1 /* OPERATION_RELEASE */ | (1u << 20) /* RELEASE_WFI_EN */ | \
     (1u << 24) /* PAYLOAD_SIZE_64BIT */)
+#define SEM_EXECUTE_RELEASE_WFI_32BIT \
+   (0x1 /* OPERATION_RELEASE */ | (1u << 20) /* RELEASE_WFI_EN */)
+#define NVC56F_NON_STALL_INTERRUPT 0x20
 #define NVC56F_MEM_OP_A            0x28
 #define NVC56F_MEM_OP_D_OPERATION_MEMBAR (0x5u << 27)
 #define NVC56F_WFI                 0x78
@@ -326,6 +382,12 @@ nvkmd_nvrm_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
       wait_seqno(ctx, NULL, ctx->seqno_submitted);
    }
 
+   if (ctx->h_fence_ctx)
+      drmCloseBufferHandle(pdev->render_fd, ctx->h_fence_ctx);
+   if (ctx->h_semsurf)
+      nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice,
+                      ctx->h_semsurf);
+
    /* Freeing the TSG frees the subcontext, channel and engine objects */
    if (ctx->h_tsg)
       nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_device,
@@ -337,6 +399,8 @@ nvkmd_nvrm_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
       nvkmd_mem_unref(ctx->notifier_mem);
    if (ctx->ring_mem)
       nvkmd_mem_unref(ctx->ring_mem);
+   if (ctx->semsurf_mem)
+      nvkmd_mem_unref(ctx->semsurf_mem);
 
    FREE(ctx);
 }
@@ -408,6 +472,31 @@ nvkmd_nvrm_exec_ctx_flush(struct nvkmd_ctx *_ctx,
    push[dw++] = (uint32_t)seqno;
    push[dw++] = (uint32_t)(seqno >> 32);
    push[dw++] = SEM_EXECUTE_RELEASE_WFI_64BIT;
+
+   if (ctx->h_fence_ctx) {
+      struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_ctx->dev->pdev);
+      const uint64_t ss_va = ctx->semsurf_mem->va->addr;
+
+      /* With 32-bit semaphores, RM and nvidia-drm extend the value using
+       * the max submitted value, which has to be published first.
+       */
+      if (!pdev->semsurf_64bit) {
+         uint64_t *max_submitted = (uint64_t *)
+            ((char *)ctx->semsurf_mem->map + pdev->semsurf_max_submitted_offset);
+         __atomic_store_n(max_submitted, seqno, __ATOMIC_RELEASE);
+      }
+
+      push[dw++] = (1u << 29) | (5u << 16) | (NVC56F_SEM_ADDR_LO >> 2);
+      push[dw++] = (uint32_t)ss_va;
+      push[dw++] = (uint32_t)(ss_va >> 32) & 0xff;
+      push[dw++] = (uint32_t)seqno;
+      push[dw++] = (uint32_t)(seqno >> 32);
+      push[dw++] = pdev->semsurf_64bit ? SEM_EXECUTE_RELEASE_WFI_64BIT
+                                       : SEM_EXECUTE_RELEASE_WFI_32BIT;
+      /* Wakes up RM, which checks the semaphore surface's waiters */
+      push[dw++] = (1u << 29) | (1u << 16) | (NVC56F_NON_STALL_INTERRUPT >> 2);
+      push[dw++] = 0;
+   }
    assert(dw * 4 <= FENCE_SLOT_B);
 
    write_gp_entry(ctx, ctx->ring_mem->va->addr + slot_off, dw * 4, false);
@@ -429,8 +518,9 @@ nvkmd_nvrm_exec_ctx_sync(struct nvkmd_ctx *_ctx,
    return wait_seqno(ctx, log_obj, ctx->seqno_submitted);
 }
 
-/* TODO: signal from a completion thread (or RM non-stall events) instead
- * of blocking the submitting thread until the GPU is done.
+/* Attaches "seqno reached" dma-fences from the semaphore surface to the
+ * syncobjs, so nothing waits on the CPU.  Without a fence context, block
+ * until the GPU is done and signal on the CPU.
  */
 static VkResult
 nvkmd_nvrm_exec_ctx_signal(struct nvkmd_ctx *_ctx,
@@ -438,11 +528,58 @@ nvkmd_nvrm_exec_ctx_signal(struct nvkmd_ctx *_ctx,
                            uint32_t signal_count,
                            const struct vk_sync_signal *signals)
 {
-   VkResult result = nvkmd_nvrm_exec_ctx_sync(_ctx, log_obj);
+   struct nvkmd_nvrm_exec_ctx *ctx = nvkmd_nvrm_exec_ctx(_ctx);
+   VkResult result;
+
+   if (!ctx->h_fence_ctx) {
+      result = nvkmd_nvrm_exec_ctx_sync(_ctx, log_obj);
+      if (result != VK_SUCCESS)
+         return result;
+
+      return nvrm_cpu_signal(_ctx, log_obj, signal_count, signals);
+   }
+
+   result = nvkmd_nvrm_exec_ctx_flush(_ctx, log_obj);
    if (result != VK_SUCCESS)
       return result;
 
-   return nvrm_cpu_signal(_ctx, log_obj, signal_count, signals);
+   const uint64_t seqno = ctx->seqno_submitted;
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct vk_drm_syncobj *s = vk_sync_as_drm_syncobj(signals[i].sync);
+      assert(s != NULL);
+
+      if (s->base.flags & VK_SYNC_IS_TIMELINE) {
+         struct drm_nvidia_semsurf_export_to_syncobj_point_params p = {
+            .fence_context_handle = ctx->h_fence_ctx,
+            .syncobj_handle = s->syncobj,
+            .wait_value = seqno,
+            .syncobj_point = signals[i].signal_value,
+         };
+         if (drmIoctl(render_fd(_ctx),
+                      DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, &p)) {
+            return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+                             "nvrm: SEMSURF_EXPORT_TO_SYNCOBJ_POINT: %m");
+         }
+      } else {
+         struct drm_nvidia_semsurf_fence_create_params p = {
+            .fence_context_handle = ctx->h_fence_ctx,
+            .wait_value = seqno,
+         };
+         if (drmIoctl(render_fd(_ctx),
+                      DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE, &p)) {
+            return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+                             "nvrm: SEMSURF_FENCE_CREATE: %m");
+         }
+         int err = drmSyncobjImportSyncFile(render_fd(_ctx), s->syncobj, p.fd);
+         close(p.fd);
+         if (err) {
+            return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+                             "nvrm: syncobj sync_file import: %m");
+         }
+      }
+   }
+
+   return VK_SUCCESS;
 }
 
 const struct nvkmd_ctx_ops nvkmd_nvrm_exec_ctx_ops = {
@@ -517,6 +654,78 @@ query_async_ce(struct nvkmd_nvrm_pdev *pdev, uint32_t *engine_out)
 
    free(engines);
    return st;
+}
+
+/* Sets up GPU-side signaling.  Failure isn't fatal: signal() falls back to
+ * waiting on the CPU.
+ */
+static void
+setup_semsurf(struct nvkmd_nvrm_exec_ctx *ctx, uint32_t engine_type)
+{
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(ctx->base.dev->pdev);
+   uint32_t st;
+
+   if (!pdev->semsurf_supported || getenv("NVKMD_NVRM_CPU_SIGNAL"))
+      return;
+
+   if (nvkmd_dev_alloc_mapped_mem(ctx->base.dev, NULL, SEMSURF_SIZE_B, 0,
+                                  NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR,
+                                  &ctx->semsurf_mem) != VK_SUCCESS)
+      return;
+   memset(ctx->semsurf_mem->map, 0, SEMSURF_SIZE_B);
+
+   const nvrm_handle h_mem = nvkmd_nvrm_mem(ctx->semsurf_mem)->h_mem;
+   NV_SEMAPHORE_SURFACE_ALLOC_PARAMETERS ap = {
+      .hSemaphoreMem = h_mem,
+      .hMaxSubmittedMem = pdev->semsurf_64bit ? 0 : h_mem,
+   };
+   ctx->h_semsurf = nvkmd_nvrm_alloc_handle(pdev);
+   st = nvkmd_nvrm_alloc(pdev->ctl_fd, pdev->h_client, pdev->h_subdevice,
+                         &ctx->h_semsurf, NV_SEMAPHORE_SURFACE,
+                         &ap, sizeof(ap));
+   if (st != NV_OK) {
+      mesa_logw("nvrm: NV_SEMAPHORE_SURFACE alloc failed (%s), signaling "
+                "on the CPU", nvkmd_nvrm_status_str(st));
+      ctx->h_semsurf = 0;
+      return;
+   }
+
+   ctx->semsurf_notify_index =
+      engine_type == NV2080_ENGINE_TYPE_GR0 ?
+      NV2080_NOTIFIERS_GRAPHICS :
+      NV2080_NOTIFIERS_CE(engine_type - NV2080_ENGINE_TYPE_COPY0);
+   NV_SEMAPHORE_SURFACE_CTRL_BIND_CHANNEL_PARAMS bp = {
+      .hChannel = ctx->h_channel,
+      .numNotifyIndices = 1,
+      .notifyIndices = { ctx->semsurf_notify_index },
+   };
+   st = nvkmd_nvrm_control(pdev->ctl_fd, pdev->h_client, ctx->h_semsurf,
+                           NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL,
+                           &bp, sizeof(bp));
+   if (st != NV_OK) {
+      mesa_logw("nvrm: semaphore surface BIND_CHANNEL failed (%s), "
+                "signaling on the CPU", nvkmd_nvrm_status_str(st));
+      return;
+   }
+
+   struct NvKmsKapiPrivImportSemaphoreSurfaceParams kp = {
+      .hClient = pdev->h_client,
+      .hSemaphoreSurface = ctx->h_semsurf,
+      .semaphoreSurfaceSize = SEMSURF_SIZE_B,
+   };
+   struct drm_nvidia_semsurf_fence_ctx_create_params cp = {
+      .index = 0,
+      .nvkms_params_ptr = (uintptr_t)&kp,
+      .nvkms_params_size = sizeof(kp),
+   };
+   if (drmIoctl(pdev->render_fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CTX_CREATE,
+                &cp)) {
+      mesa_logw("nvrm: SEMSURF_FENCE_CTX_CREATE failed (%m), signaling on "
+                "the CPU");
+      return;
+   }
+
+   ctx->h_fence_ctx = cp.handle;
 }
 
 static VkResult
@@ -701,6 +910,8 @@ create_exec_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    result = nvkmd_nvrm_pdev_get_usermode(pdev, log_obj, &ctx->doorbell);
    if (result != VK_SUCCESS)
       goto fail;
+
+   setup_semsurf(ctx, engine_type);
 
    *ctx_out = &ctx->base;
 
