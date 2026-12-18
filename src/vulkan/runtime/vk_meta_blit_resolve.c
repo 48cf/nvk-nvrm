@@ -106,8 +106,10 @@ compute_off_scale(uint32_t src_level_size,
       SWAP(src0, src1);
    }
 
+   /* A zero-sized source region is allowed and samples the edge at src0
+    * everywhere: the scale below becomes 0 and the shader clamps.
+    */
    double src_region_size = (double)src1 - (double)src0;
-   assert(src_region_size != 0);
 
    double dst_region_size = (double)*dst1_out - (double)*dst0_out;
    assert(dst_region_size > 0);
