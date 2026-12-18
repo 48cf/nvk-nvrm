@@ -157,11 +157,11 @@ const struct nvkmd_ctx_ops nvkmd_nvrm_bind_ctx_ops = {
  *               the GPU has consumed it.
  */
 
-#define RING_SIZE_B     (64 * 1024)
+#define RING_SIZE_B     (128 * 1024)
 #define SEM_OFF         0x0
 #define GPFIFO_OFF      0x1000
 #define FENCE_OFF       0x4000
-#define FENCE_SLOT_B    32
+#define FENCE_SLOT_B    64
 
 static_assert(GPFIFO_OFF + NVKMD_NVRM_GPFIFO_ENTRIES * 8 <= FENCE_OFF,
               "GPFIFO overlaps fence slots");
@@ -180,6 +180,10 @@ static_assert((NVKMD_NVRM_GPFIFO_ENTRIES &
 #define SEM_EXECUTE_RELEASE_WFI_64BIT \
    (0x1 /* OPERATION_RELEASE */ | (1u << 20) /* RELEASE_WFI_EN */ | \
     (1u << 24) /* PAYLOAD_SIZE_64BIT */)
+#define NVC56F_MEM_OP_A            0x28
+#define NVC56F_MEM_OP_D_OPERATION_MEMBAR (0x5u << 27)
+#define NVC56F_WFI                 0x78
+#define NVC56F_WFI_SCOPE_ALL       0x1
 #define NVC361_NOTIFY_CHANNEL_PENDING 0x90
 
 static inline void *
@@ -382,15 +386,31 @@ nvkmd_nvrm_exec_ctx_flush(struct nvkmd_ctx *_ctx,
     */
    const uint32_t slot_off = FENCE_OFF + ctx->put * FENCE_SLOT_B;
    uint32_t *push = (uint32_t *)((char *)ring_map(ctx) + slot_off);
-   push[0] = (1u << 29) /* SEC_OP_INC_METHOD */ | (5u << 16) |
-             (NVC56F_SEM_ADDR_LO >> 2);
-   push[1] = (uint32_t)sem_va;
-   push[2] = (uint32_t)(sem_va >> 32) & 0xff;
-   push[3] = (uint32_t)seqno;
-   push[4] = (uint32_t)(seqno >> 32);
-   push[5] = SEM_EXECUTE_RELEASE_WFI_64BIT;
+   uint32_t dw = 0;
 
-   write_gp_entry(ctx, ctx->ring_mem->va->addr + slot_off, 6 * 4, false);
+   /* Wait for the engine to go idle, then make all of its writes visible
+    * (to other engines, other clients and the CPU) before any fence value
+    * lands.  RELEASE_WFI alone doesn't order the engine's memory writes
+    * against the semaphore write.
+    */
+   push[dw++] = (1u << 29) | (1u << 16) | (NVC56F_WFI >> 2);
+   push[dw++] = NVC56F_WFI_SCOPE_ALL;
+   push[dw++] = (1u << 29) | (4u << 16) | (NVC56F_MEM_OP_A >> 2);
+   push[dw++] = 0;
+   push[dw++] = 0;
+   push[dw++] = 0; /* MEM_OP_C: MEMBAR_TYPE_SYS_MEMBAR */
+   push[dw++] = NVC56F_MEM_OP_D_OPERATION_MEMBAR;
+
+   push[dw++] = (1u << 29) /* SEC_OP_INC_METHOD */ | (5u << 16) |
+                (NVC56F_SEM_ADDR_LO >> 2);
+   push[dw++] = (uint32_t)sem_va;
+   push[dw++] = (uint32_t)(sem_va >> 32) & 0xff;
+   push[dw++] = (uint32_t)seqno;
+   push[dw++] = (uint32_t)(seqno >> 32);
+   push[dw++] = SEM_EXECUTE_RELEASE_WFI_64BIT;
+   assert(dw * 4 <= FENCE_SLOT_B);
+
+   write_gp_entry(ctx, ctx->ring_mem->va->addr + slot_off, dw * 4, false);
    kick(ctx);
 
    return check_channel_error(ctx, log_obj);
