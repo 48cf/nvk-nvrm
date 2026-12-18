@@ -19,6 +19,8 @@
 #include "util/u_memory.h"
 #include "util/hash_table.h"
 #include "util/vma.h"
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -185,6 +187,12 @@ struct nvkmd_nvrm_va {
 
    /* How much of the heap this VA occupies (size_B, or more for sparse) */
    uint64_t heap_size_B;
+   /* RM's UNMAP_MEMORY_DMA only removes (part of) the one mapping
+    * containing its start address, so we track every live mapping
+    * [start, end) and unmap them one by one.
+    */
+   simple_mtx_t maps_mutex;
+   struct util_dynarray maps;
 };
 
 NVKMD_DECL_SUBCLASS(va, nvrm);

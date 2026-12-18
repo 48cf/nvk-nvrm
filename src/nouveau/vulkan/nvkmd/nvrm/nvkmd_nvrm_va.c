@@ -4,6 +4,7 @@
  */
 
 #include "nvkmd_nvrm.h"
+#include "util/log.h"
 
 #include "util/bitscan.h"
 #include "util/macros.h"
@@ -164,6 +165,8 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
    va->base.pte_kind = pte_kind;
    va->base.size_B = size_B;
    va->heap_size_B = heap_size_B;
+   simple_mtx_init(&va->maps_mutex, mtx_plain);
+   util_dynarray_init(&va->maps, NULL);
 
    *va_out = &va->base;
 
@@ -175,8 +178,9 @@ nvrm_unmap_dma(struct nvkmd_nvrm_va *va, uint64_t addr, uint64_t range_B)
 {
    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(va->base.dev->pdev);
 
-   /* A non-zero size unmaps (and splits) every mapping overlapping the
-    * range, so this works for arbitrary sub-ranges of earlier binds.
+   /* RM finds the one mapping containing addr and unmaps [addr,
+    * addr + range_B) of it, keeping the rest.  The range must not extend
+    * past that mapping; see unmap_range_locked().
     */
    NVOS47_PARAMETERS p = {
       .hClient = pdev->h_client,
@@ -193,6 +197,48 @@ nvrm_unmap_dma(struct nvkmd_nvrm_va *va, uint64_t addr, uint64_t range_B)
    return p.status;
 }
 
+struct nvrm_va_map {
+   uint64_t start, end;
+};
+
+/* Unmap everything in [start, end), one RM call per (part of a) mapping.
+ * Called with maps_mutex held.
+ */
+static void
+unmap_range_locked(struct nvkmd_nvrm_va *va, uint64_t start, uint64_t end)
+{
+   struct util_dynarray keep;
+   util_dynarray_init(&keep, NULL);
+   util_dynarray_foreach(&va->maps, struct nvrm_va_map, m) {
+      if (!(m->start < end && start < m->end)) {
+         util_dynarray_append_typed(&keep, struct nvrm_va_map, *m);
+         continue;
+      }
+
+      const uint64_t u_start = MAX2(m->start, start);
+      const uint64_t u_end = MIN2(m->end, end);
+      uint32_t st = nvrm_unmap_dma(va, u_start, u_end - u_start);
+      if (st != NV_OK) {
+         mesa_logw("nvrm: UNMAP_MEMORY_DMA [0x%" PRIx64 ", 0x%" PRIx64
+                   ") of mapping [0x%" PRIx64 ", 0x%" PRIx64 ") failed: %s",
+                   u_start, u_end, m->start, m->end,
+                   nvkmd_nvrm_status_str(st));
+      }
+
+      /* RM keeps the parts left and right of the unmapped range */
+      if (m->start < u_start) {
+         util_dynarray_append_typed(&keep, struct nvrm_va_map,
+                                    ((struct nvrm_va_map) { m->start, u_start }));
+      }
+      if (u_end < m->end) {
+         util_dynarray_append_typed(&keep, struct nvrm_va_map,
+                                    ((struct nvrm_va_map) { u_end, m->end }));
+      }
+   }
+   util_dynarray_fini(&va->maps);
+   va->maps = keep;
+}
+
 static void
 nvkmd_nvrm_va_free(struct nvkmd_va *_va)
 {
@@ -205,11 +251,14 @@ nvkmd_nvrm_va_free(struct nvkmd_va *_va)
       nvkmd_nvrm_free(pdev->ctl_fd, pdev->h_client, pdev->h_device,
                       va->h_virt);
    } else {
-      /* Drop whatever is still bound.  RM reports an error if nothing was
-       * mapped in the range, which is fine.
-       */
-      nvrm_unmap_dma(va, va->base.addr, va->base.size_B);
+      /* Drop whatever is still bound */
+      simple_mtx_lock(&va->maps_mutex);
+      unmap_range_locked(va, va->base.addr, va->base.addr + va->base.size_B);
+      simple_mtx_unlock(&va->maps_mutex);
    }
+
+   util_dynarray_fini(&va->maps);
+   simple_mtx_destroy(&va->maps_mutex);
 
    free_heap_addr(dev, va->base.flags, va->base.addr, va->heap_size_B);
    FREE(va);
@@ -246,6 +295,12 @@ nvkmd_nvrm_va_bind_mem(struct nvkmd_va *_va,
    if (_va->pte_kind != 0)
       flags |= DRF_DEF(OS46, _FLAGS, _PAGE_KIND_OVERRIDE, _YES);
 
+   struct nvkmd_nvrm_va *va = nvkmd_nvrm_va(_va);
+   simple_mtx_lock(&va->maps_mutex);
+
+   /* Binding over a live mapping replaces it (sparse rebinds do this) */
+   unmap_range_locked(va, addr, addr + range_B);
+
    NVOS46_PARAMETERS p = {
       .hClient = pdev->h_client,
       .hDevice = pdev->h_device,
@@ -263,6 +318,7 @@ nvkmd_nvrm_va_bind_mem(struct nvkmd_va *_va,
       p.status = NV_ERR_GENERIC;
 
    if (p.status != NV_OK) {
+      simple_mtx_unlock(&va->maps_mutex);
       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "nvrm: MAP_MEMORY_DMA of 0x%" PRIx64 " bytes at "
                        "0x%" PRIx64 " failed: %s", range_B, addr,
@@ -270,6 +326,9 @@ nvkmd_nvrm_va_bind_mem(struct nvkmd_va *_va,
    }
 
    assert(p.dmaOffset == addr);
+   util_dynarray_append_typed(&va->maps, struct nvrm_va_map,
+                              ((struct nvrm_va_map) { addr, addr + range_B }));
+   simple_mtx_unlock(&va->maps_mutex);
 
    return VK_SUCCESS;
 }
@@ -281,11 +340,13 @@ nvkmd_nvrm_va_unbind(struct nvkmd_va *_va,
                      uint64_t range_B)
 {
    /* Unbinding a range with nothing mapped in it is valid in Vulkan (and
-    * happens a lot with sparse), but RM reports it as an error.  RM has no
-    * way to tell us "partially mapped", so treat any failure as "nothing
-    * was there".
+    * happens a lot with sparse); we only unmap what's actually there.
     */
-   nvrm_unmap_dma(nvkmd_nvrm_va(_va), _va->addr + va_offset_B, range_B);
+   struct nvkmd_nvrm_va *va = nvkmd_nvrm_va(_va);
+   const uint64_t start = _va->addr + va_offset_B;
+   simple_mtx_lock(&va->maps_mutex);
+   unmap_range_locked(va, start, start + range_B);
+   simple_mtx_unlock(&va->maps_mutex);
 
    return VK_SUCCESS;
 }
