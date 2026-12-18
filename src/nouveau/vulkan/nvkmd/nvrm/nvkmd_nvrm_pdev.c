@@ -164,8 +164,13 @@ nvrm_pick_classes(const NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS *cl,
       case 0xb5: slot = &info->cls_copy;    break;
       case 0x6f: slot = &info->cls_gpfifo;  break;
       case 0x2d: slot = &info->cls_eng2d;   break;
-      /* KEPLER_INLINE_TO_MEMORY_*, which NVK treats as M2MF */
-      case 0x40: slot = &info->cls_m2mf;    break;
+      /* KEPLER_INLINE_TO_MEMORY_*, which NVK treats as M2MF.  Other
+       * classes end in 0x40 too (e.g. AMPERE_SMC_MONITOR_SESSION).
+       */
+      case 0x40:
+         if (cls == 0xa040 || cls == 0xa140 || cls == 0xcd40)
+            slot = &info->cls_m2mf;
+         break;
       default: break;
       }
 
