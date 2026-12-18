@@ -247,6 +247,14 @@ nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
        pdev->base.dev_info.bar_size_B < pdev->base.dev_info.vram_size_B)
       vram = false;
 
+   /* Shared memory without a PTE kind holds pitch-linear data for another
+    * process, which may well read it with the CPU.  E.g. KWin on NVIDIA
+    * can't sample 16-bit formats on the GPU and copies them with the CPU,
+    * which is unusably slow through BAR1 and stalls the whole desktop.
+    */
+   if (vram && (flags & NVKMD_MEM_SHARED) && pte_kind == 0)
+      vram = false;
+
    /* Discrete GPU: sysmem maps are cached+snooped, VRAM maps are WC.  Both
     * are coherent from Vulkan's point of view.
     */
