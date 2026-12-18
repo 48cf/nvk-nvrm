@@ -460,6 +460,18 @@ impl Image {
         image.tile_mode = (u16::from(image.levels[0].tiling.y_log2) << 4)
             | (u16::from(image.levels[0].tiling.z_log2) << 8);
 
+        // For images smaller than a block, the tiling is clamped like for any
+        // other image, and that's also how NVIDIA's driver lays out and reads
+        // them.  However, it validates the buffer size against the modifier's
+        // full block height, so pad the size to cover it.
+        if info.modifier != DRM_FORMAT_MOD_INVALID {
+            let bl_mod = BlockLinearModifier::try_from(info.modifier).unwrap();
+            let mut ext_B = image.level_extent_B(0);
+            ext_B.array_len = 1;
+            let full_B = ext_B.align(&bl_mod.tiling().extent_B()).size_B();
+            image.size_B = std::cmp::max(image.size_B, full_B);
+        }
+
         image.align_B = std::cmp::max(image.align_B, 4096);
         image.size_B = image.size_B.next_multiple_of(image.align_B.into());
 
