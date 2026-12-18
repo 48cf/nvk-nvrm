@@ -4,6 +4,7 @@
  */
 
 #include "nvkmd_nvrm.h"
+#include "util/log.h"
 
 #include "util/bitscan.h"
 #include "util/u_math.h"
@@ -90,8 +91,8 @@ struct NvKmsKapiPrivExportMemoryParams {
 #define NVKMD_NVRM_SYSMEM_PAGE_B 4096
 
 static uint32_t
-nvrm_alloc_phys(struct nvkmd_nvrm_pdev *pdev, bool vram, uint64_t size_B,
-                nvrm_handle *h_out)
+nvrm_alloc_phys(struct nvkmd_nvrm_pdev *pdev, bool vram, bool scanout,
+                uint64_t size_B, nvrm_handle *h_out)
 {
    NV_MEMORY_ALLOCATION_PARAMS params = {
       .owner = NVKMD_NVRM_OWNER,
@@ -104,9 +105,18 @@ nvrm_alloc_phys(struct nvkmd_nvrm_pdev *pdev, bool vram, uint64_t size_B,
       cls = NV01_MEMORY_LOCAL_USER;
       /* PHYSICALITY_DEFAULT would mean contiguous */
       params.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) |
-                    DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS) |
                     DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
                     DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH);
+      if (scanout) {
+         /* The display engine reads scanout surfaces linearly from physical
+          * memory, so they must be contiguous; nvidia-drm doesn't check.
+          * Like NVKMS's own scanout allocations, also mark them ISO.
+          */
+         params.attr |= DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS);
+         params.attr2 = DRF_DEF(OS32, _ATTR2, _ISO, _YES);
+      } else {
+         params.attr |= DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS);
+      }
    } else {
       cls = NV01_MEMORY_SYSTEM;
       /* CPU-cached; GPU coherence comes from CACHE_SNOOP at map time */
@@ -263,12 +273,26 @@ nvrm_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    align_B = MAX2(align_B, pdev->base.bind_align_B);
    size_B = align64(size_B, align_B);
 
+   /* Shared VRAM may get scanned out (swapchain images, buffers exported to
+    * the compositor).
+    */
    nvrm_handle h_mem;
-   st = nvrm_alloc_phys(pdev, vram, size_B, &h_mem);
+   const bool scanout = vram && (flags & NVKMD_MEM_SHARED);
+   st = nvrm_alloc_phys(pdev, vram, scanout, size_B, &h_mem);
+   if (st != NV_OK && scanout) {
+      static bool warned;
+      if (!warned) {
+         warned = true;
+         mesa_logw("nvrm: contiguous VRAM allocation of %" PRIu64 " B failed "
+                   "(%s), shared images may not scan out correctly",
+                   size_B, nvkmd_nvrm_status_str(st));
+      }
+      st = nvrm_alloc_phys(pdev, vram, false, size_B, &h_mem);
+   }
    if (st != NV_OK && vram && (flags & NVKMD_MEM_LOCAL)) {
       /* LOCAL may spill to GART when VRAM is full */
       vram = false;
-      st = nvrm_alloc_phys(pdev, vram, size_B, &h_mem);
+      st = nvrm_alloc_phys(pdev, vram, false, size_B, &h_mem);
    }
    if (st != NV_OK) {
       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
